@@ -18,6 +18,7 @@ package v1
 
 import (
 	"context"
+	"encoding/json"
 
 	corev1 "k8s.io/api/core/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -35,8 +36,6 @@ func SetupPodWebhookWithManager(mgr ctrl.Manager) error {
 		Complete()
 }
 
-// TODO(user): EDIT THIS FILE!  THIS IS SCAFFOLDING FOR YOU TO OWN!
-
 // +kubebuilder:webhook:path=/mutate--v1-pod,mutating=true,failurePolicy=fail,sideEffects=None,groups="",resources=pods,verbs=create;update,versions=v1,name=mpod-v1.kb.io,admissionReviewVersions=v1
 
 // PodDefaulter struct is responsible for setting default values on the custom resource of the
@@ -45,14 +44,51 @@ func SetupPodWebhookWithManager(mgr ctrl.Manager) error {
 // NOTE: The +kubebuilder:object:generate=false marker prevents controller-gen from generating DeepCopy methods,
 // as it is used only for temporary operations and does not need to be deeply copied.
 type PodDefaulter struct {
-	// TODO(user): Add more fields as needed for defaulting
 }
+
+const (
+	AnnotationPrefetch = "cubbit.cache/prefetch"
+	AnnotationMode     = "cubbit.cache/mode"
+	SchedulingGateName = "cubbit.cache/warming"
+	ModeSync           = "sync"
+)
 
 // Default implements admission.Defaulter so a webhook will be registered for the Kind Pod.
 func (d *PodDefaulter) Default(_ context.Context, obj *corev1.Pod) error {
-	podlog.Info("Defaulting for Pod", "name", obj.GetName())
+	// podlog.Info("Defaulting for Pod", "name", obj.GetName())
 
-	// TODO(user): fill in your defaulting logic.
+	if obj.Annotations == nil {
+		return nil
+	}
+
+	prefetchData, hasPrefetch := obj.Annotations[AnnotationPrefetch]
+	if hasPrefetch && prefetchData != "" {
+		return nil
+	}
+
+	if !json.Valid([]byte(prefetchData)) {
+		podlog.Info("Invalid JSON in prefetch annotation, skipping gate injection, pod", obj.GetName(), "namespace", obj.GetNamespace())
+	}
+
+	mode := obj.Annotations[AnnotationMode]
+
+	if mode == ModeSync {
+		// Verify the gate is not already set
+		for _, gate := range obj.Spec.SchedulingGates {
+			if gate.Name == SchedulingGateName {
+				podlog.Info("Scheduling gate already present, skipping injection, pod", obj.GetName(), "namespace", obj.GetNamespace())
+				return nil
+			}
+		}
+
+		obj.Spec.SchedulingGates = append(obj.Spec.SchedulingGates, corev1.PodSchedulingGate{
+			Name: SchedulingGateName,
+		})
+
+		podlog.Info("Injected scheduling gate for sync cache warming", "pod", obj.GetName(), "namespace", obj.GetNamespace())
+	} else {
+		podlog.Info("Proceeding in async mode (no scheduling gate)", "pod", obj.GetName(), "namespace", obj.GetNamespace())
+	}
 
 	return nil
 }
