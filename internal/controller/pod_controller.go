@@ -17,19 +17,53 @@ limitations under the License.
 package controller
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"net/http"
+	"os"
+	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 )
 
+const (
+	AnnotationPrefetch = "cubbit.cache/prefetch"
+	AnnotationMode     = "cubbit.cache/mode"
+	AnnotationJobIDs   = "cubbit.cache/job-ids"
+	SchedulingGateName = "cubbit.cache/warming"
+	ModeSync           = "sync"
+)
+
+// Payload structure matching the Smart Cache API
+type PrefetchRequest struct {
+	Bucket          string `json:"bucket"`
+	Prefix          string `json:"prefix,omitempty"`
+	Priority        string `json:"priority,omitempty"`
+	GracePeriod     string `json:"grace_period,omitempty"`
+	AccessKeyID     string `json:"access_key_id,omitempty"`
+	SecretAccessKey string `json:"secret_access_key,omitempty"`
+}
+
+type PrefetchResponse struct {
+	JobID string `json:"job_id"`
+}
+
+type JobStatusResponse struct {
+	Status string `json:"status"`
+}
+
 // PodReconciler reconciles a Pod object
 type PodReconciler struct {
 	client.Client
-	Scheme *runtime.Scheme
+	Scheme     *runtime.Scheme
+	HTTPClient *http.Client
 }
 
 // +kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch;create;update;patch;delete
@@ -38,19 +72,45 @@ type PodReconciler struct {
 
 // Reconcile is part of the main kubernetes reconciliation loop which aims to
 // move the current state of the cluster closer to the desired state.
-// TODO(user): Modify the Reconcile function to compare the state specified by
-// the Pod object against the actual cluster state, and then
-// perform operations to make the cluster state reflect the state specified by
-// the user.
-//
-// For more details, check Reconcile and its Result here:
-// - https://pkg.go.dev/sigs.k8s.io/controller-runtime@v0.25.0/pkg/reconcile
 func (r *PodReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	_ = logf.FromContext(ctx)
 
-	// TODO(user): your logic here
+	// 1. Fetch the Pod
+	var pod corev1.Pod
+	if err := r.Get(ctx, req.NamespacedName, &pod); err != nil {
+		if errors.IsNotFound(err) {
+			return ctrl.Result{}, nil // Pod not found
+		}
+		return ctrl.Result{}, err // Error reading the object
+	}
 
-	return ctrl.Result{}, nil
+	// 2. Filter out irrelevant Pods
+	if pod.Annotations == nil {
+		return ctrl.Result{}, nil
+	}
+	prefetchData, hasPrefetch := pod.Annotations[AnnotationPrefetch]
+	if !hasPrefetch {
+		return ctrl.Result{}, nil
+	}
+
+	// 3. Check if the jobs have already been triggered
+	jobIDs, hasJobs := pod.Annotations[AnnotationJobIDs]
+	if !hasJobs {
+		return r.triggerPrefetchJobs(ctx, &pod, prefetchData)
+	}
+
+	// 4. In "Async" mode, return
+	if pod.Annotations[AnnotationMode] != ModeSync {
+		return ctrl.Result{}, nil
+	}
+
+	// 5. In "Sync" mode, check if the gate is already removed
+	if !r.hasSchedulingGate(&pod) {
+		return ctrl.Result{}, nil
+	}
+
+	// 6. Poll the status of ongoing jobs
+	return r.pollJobStatuses(ctx, &pod, strings.Split(jobIDs, ","))
 }
 
 // SetupWithManager sets up the controller with the Manager.
@@ -59,4 +119,113 @@ func (r *PodReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		For(&corev1.Pod{}).
 		Named("pod").
 		Complete(r)
+}
+
+func (r *PodReconciler) triggerPrefetchJobs(ctx context.Context, pod *corev1.Pod, prefetchData string) (ctrl.Result, error) {
+	log := logf.FromContext(ctx)
+
+	var requests []PrefetchRequest
+	if err := json.Unmarshal([]byte(prefetchData), &requests); err != nil {
+		log.Error(err, "Failed to parse JSON array")
+		// Remove gate to prevent infinite hang on bad user input
+		return r.removeGate(ctx, pod)
+	}
+
+	endpoint := os.Getenv("SMART_CACHE_API_ENDPOINT")
+	token := os.Getenv("SMART_CACHE_API_TOKEN")
+
+	var jobIDs []string
+	for _, req := range requests {
+		payloadBytes, _ := json.Marshal(req)
+		httpReq, _ := http.NewRequest(http.MethodPost, endpoint+"_cache/admin/v1/prefetch", bytes.NewBuffer(payloadBytes))
+		httpReq.Header.Set("x-cbt-internal-auth", token)
+		httpReq.Header.Set("Content-Type", "application/json")
+
+		resp, err := r.HTTPClient.Do(httpReq)
+		if err != nil || resp.StatusCode >= 400 {
+			log.Error(err, "Smart Cache POST failed", "bucket", req.Bucket, "status", resp.StatusCode)
+			continue
+		}
+		defer resp.Body.Close()
+
+		var result PrefetchResponse
+		json.NewDecoder(resp.Body).Decode(&result)
+		if result.JobID != "" {
+			jobIDs = append(jobIDs, result.JobID)
+		}
+	}
+
+	if pod.Annotations == nil {
+		pod.Annotations = make(map[string]string)
+	}
+	pod.Annotations[AnnotationJobIDs] = strings.Join(jobIDs, ",")
+	if err := r.Update(ctx, pod); err != nil {
+		return ctrl.Result{}, err
+	}
+
+	log.Info("Successfully triggered prefetch jobs", "jobIDs", jobIDs)
+
+	if pod.Annotations[AnnotationMode] == ModeSync {
+		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+	}
+	return ctrl.Result{}, nil
+}
+
+func (r *PodReconciler) removeGate(ctx context.Context, pod *corev1.Pod) (ctrl.Result, error) {
+	var newGates []corev1.PodSchedulingGate
+	for _, gate := range pod.Spec.SchedulingGates {
+		if gate.Name != SchedulingGateName {
+			newGates = append(newGates, gate)
+		}
+	}
+	pod.Spec.SchedulingGates = newGates
+
+	if err := r.Update(ctx, pod); err != nil {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{}, nil
+}
+
+func (r *PodReconciler) hasSchedulingGate(pod *corev1.Pod) bool {
+	for _, gate := range pod.Spec.SchedulingGates {
+		if gate.Name == SchedulingGateName {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *PodReconciler) pollJobStatuses(ctx context.Context, pod *corev1.Pod, jobIDs []string) (ctrl.Result, error) {
+	log := logf.FromContext(ctx)
+	endpoint := os.Getenv("SMART_CACHE_API_ENDPOINT")
+	token := os.Getenv("SMART_CACHE_API_TOKEN")
+
+	allCompleted := true
+
+	for _, jobID := range jobIDs {
+		req, _ := http.NewRequest(http.MethodGet, endpoint+"_cache/admin/v1/prefetch/"+jobID, nil)
+		req.Header.Set("x-cbt-internal-auth", token)
+
+		resp, err := r.HTTPClient.Do(req)
+		if err != nil {
+			return ctrl.Result{RequeueAfter: 5 * time.Second}, err
+		}
+		defer resp.Body.Close()
+
+		var status JobStatusResponse
+		json.NewDecoder(resp.Body).Decode(&status)
+
+		if status.Status != "completed" && status.Status != "failed" {
+			allCompleted = false
+			break // At least one job is still in progress, stop checking the rest
+		}
+	}
+
+	if !allCompleted {
+		log.Info("Prefetch jobs still in progress, requeuing...")
+		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+	}
+
+	log.Info(("All prefetch jobs completed, removing scheduling gate"))
+	return r.removeGate(ctx, pod)
 }
