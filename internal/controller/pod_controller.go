@@ -25,6 +25,7 @@ import (
 	"strings"
 	"time"
 	"fmt"
+	"io"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
@@ -57,6 +58,7 @@ type PrefetchResponse struct {
 }
 
 type JobStatusResponse struct {
+	JobID  string `json:"job_id"`
 	Status string `json:"status"`
 }
 
@@ -185,15 +187,18 @@ func (r *PodReconciler) triggerPrefetchJobs(ctx context.Context, pod *corev1.Pod
 		pod.Annotations = make(map[string]string)
 	}
 	pod.Annotations[AnnotationJobIDs] = strings.Join(jobIDs, ",")
-	if err := r.Update(ctx, pod); err != nil {
+	if err := r.Client.Update(ctx, pod); err != nil {
 		return ctrl.Result{}, err
 	}
 
 	log.Info("Successfully triggered prefetch jobs", "jobIDs", jobIDs)
 
 	if pod.Annotations[AnnotationMode] == ModeSync {
+		log.Info("Prefetch jobs triggered in Sync mode. Waiting 5s to check status...", "jobIDs", jobIDs)
 		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 	}
+
+	log.Info("Prefetch jobs triggered in Async mode. Unblocking Pod immediately.")
 	return ctrl.Result{}, nil
 }
 
@@ -221,37 +226,92 @@ func (r *PodReconciler) hasSchedulingGate(pod *corev1.Pod) bool {
 	return false
 }
 
+
 func (r *PodReconciler) pollJobStatuses(ctx context.Context, pod *corev1.Pod, jobIDs []string) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
-	endpoint := os.Getenv("SMART_CACHE_API_ENDPOINT")
-	token := os.Getenv("SMART_CACHE_API_TOKEN")
-
-	allCompleted := true
+	allJobsFinished := true
 
 	for _, jobID := range jobIDs {
-		req, _ := http.NewRequest(http.MethodGet, endpoint+"_cache/admin/v1/prefetch/"+jobID, nil)
-		req.Header.Set("x-cbt-internal-auth", token)
-
-		resp, err := r.HTTPClient.Do(req)
-		if err != nil {
-			return ctrl.Result{RequeueAfter: 5 * time.Second}, err
+		if jobID == "" {
+			continue
 		}
-		defer resp.Body.Close()
 
-		var status JobStatusResponse
-		json.NewDecoder(resp.Body).Decode(&status)
+		status, err := r.checkJobStatus(jobID)
+		if err != nil {
+			log.Error(err, "Network error checking job status, will retry", "jobID", jobID)
+			return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+		}
 
-		if status.Status != "completed" && status.Status != "failed" {
-			allCompleted = false
-			break // At least one job is still in progress, stop checking the rest
+		if status == "failed" {
+			log.Error(nil, "Smart Cache prefetch job failed! Pod will start without cached data.", "jobID", jobID)
+			continue // Treat as finished so we don't stall the pod forever
+		}
+
+		if status != "completed" {
+			log.Info("Prefetch job still in progress...", "jobID", jobID, "status", status)
+			allJobsFinished = false
+			break
 		}
 	}
 
-	if !allCompleted {
-		log.Info("Prefetch jobs still in progress, requeuing...")
+	if !allJobsFinished {
 		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 	}
 
-	log.Info(("All prefetch jobs completed, removing scheduling gate"))
-	return r.removeGate(ctx, pod)
+	log.Info("All prefetch jobs completed! Unblocking Pod.")
+
+	// Clean up the annotation (optional, but good practice)
+	delete(pod.Annotations, AnnotationJobIDs)
+	
+	// Remove the scheduling gate to finally start the Pod
+	return r.removeGate(ctx, pod) // (Or put your inline gate removal code here)
+}
+
+func (r *PodReconciler) checkJobStatus(jobID string) (string, error) {
+	endpoint := os.Getenv("SMART_CACHE_API_ENDPOINT")
+	token := os.Getenv("SMART_CACHE_API_TOKEN")
+
+	if endpoint == "" {
+		return "", fmt.Errorf("SMART_CACHE_API_ENDPOINT is empty")
+	}
+
+	baseURL := strings.TrimRight(endpoint, "/")
+	statusURL := fmt.Sprintf("%s/_cache/admin/v1/prefetch/%s", baseURL, jobID)
+
+	httpReq, err := http.NewRequest(http.MethodGet, statusURL, nil)
+	if err != nil {
+		return "", fmt.Errorf("failed to construct status request: %w", err)
+	}
+
+	if token != "" {
+		httpReq.Header.Set("x-cbt-internal-auth", token)
+	}
+
+	resp, err := r.HTTPClient.Do(httpReq)
+	if err != nil {
+		return "", fmt.Errorf("network request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	bodyBytes, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return "", fmt.Errorf("failed to read response body: %w", err)
+	}
+	bodyString := strings.ToLower(strings.TrimSpace(string(bodyBytes)))
+
+	// Handle the eventual consistency "job not found" edge case directly
+	if resp.StatusCode == http.StatusNotFound || strings.Contains(bodyString, "job not found") {
+		return "pending", nil
+	}
+
+	if resp.StatusCode >= 400 {
+		return "", fmt.Errorf("API returned HTTP %d: %s", resp.StatusCode, bodyString)
+	}
+
+	var result JobStatusResponse
+	if err := json.Unmarshal(bodyBytes, &result); err != nil {
+		return "", fmt.Errorf("failed to decode JSON response: %w, body: %s", err, bodyString)
+	}
+
+	return result.Status, nil
 }
