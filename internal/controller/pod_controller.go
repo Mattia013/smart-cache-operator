@@ -24,6 +24,7 @@ import (
 	"os"
 	"strings"
 	"time"
+	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
@@ -64,6 +65,7 @@ type PodReconciler struct {
 	client.Client
 	Scheme     *runtime.Scheme
 	HTTPClient *http.Client
+	SmartCacheEndpoint string
 }
 
 // +kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch;create;update;patch;delete
@@ -134,25 +136,49 @@ func (r *PodReconciler) triggerPrefetchJobs(ctx context.Context, pod *corev1.Pod
 	endpoint := os.Getenv("SMART_CACHE_API_ENDPOINT")
 	token := os.Getenv("SMART_CACHE_API_TOKEN")
 
+	if endpoint == "" {
+		log.Error(nil, "FATAL: SMART_CACHE_API_ENDPOINT is empty!")
+		return ctrl.Result{}, nil
+	}
+	if token == "" {
+		log.Error(nil, "FATAL: SMART_CACHE_API_TOKEN is empty!")
+		return ctrl.Result{}, nil
+	}
+
 	var jobIDs []string
 	for _, req := range requests {
-		payloadBytes, _ := json.Marshal(req)
-		httpReq, _ := http.NewRequest(http.MethodPost, endpoint+"_cache/admin/v1/prefetch", bytes.NewBuffer(payloadBytes))
+		payloadBytes, err := json.Marshal(req)
+		if err != nil {
+			log.Error(err, "Failed to marshal request payload")
+			continue
+		}
+		prefetchURL := endpoint + "/_cache/admin/v1/prefetch"
+		httpReq, err := http.NewRequest(http.MethodPost, prefetchURL, bytes.NewBuffer(payloadBytes))
+		if err != nil {
+			log.Error(err, "Failed to construct HTTP request", "url", prefetchURL)
+			continue
+		}
 		httpReq.Header.Set("x-cbt-internal-auth", token)
 		httpReq.Header.Set("Content-Type", "application/json")
 
 		resp, err := r.HTTPClient.Do(httpReq)
-		if err != nil || resp.StatusCode >= 400 {
-			log.Error(err, "Smart Cache POST failed", "bucket", req.Bucket, "status", resp.StatusCode)
+		if err != nil {
+			log.Error(err, "Smart Cache POST network request failed", "bucket", req.Bucket)
 			continue
 		}
-		defer resp.Body.Close()
+		
+		if resp.StatusCode >= 400 {
+			log.Error(fmt.Errorf("HTTP %d", resp.StatusCode), "Smart Cache API rejected request", "bucket", req.Bucket)
+			resp.Body.Close()
+			continue
+		}
 
 		var result PrefetchResponse
 		json.NewDecoder(resp.Body).Decode(&result)
 		if result.JobID != "" {
 			jobIDs = append(jobIDs, result.JobID)
 		}
+		defer resp.Body.Close()
 	}
 
 	if pod.Annotations == nil {

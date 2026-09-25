@@ -20,6 +20,8 @@ import (
 	"crypto/tls"
 	"flag"
 	"os"
+	"net/http"
+	"time"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
 	// to ensure that exec-entrypoint and run can make use of them.
@@ -184,6 +186,10 @@ func main() {
 	if err := (&controller.PodReconciler{
 		Client: mgr.GetClient(),
 		Scheme: mgr.GetScheme(),
+
+		HTTPClient: &http.Client{Timeout: 10 * time.Second},
+		SmartCacheEndpoint: os.Getenv("SMART_CACHE_API_ENDPOINT"),
+
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "pod")
 		os.Exit(1)
