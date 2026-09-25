@@ -77,7 +77,7 @@ type PodReconciler struct {
 // Reconcile is part of the main kubernetes reconciliation loop which aims to
 // move the current state of the cluster closer to the desired state.
 func (r *PodReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	_ = logf.FromContext(ctx)
+	log := logf.FromContext(ctx)
 
 	// 1. Fetch the Pod
 	var pod corev1.Pod
@@ -102,18 +102,23 @@ func (r *PodReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.R
 	if !hasJobs {
 		return r.triggerPrefetchJobs(ctx, &pod, prefetchData)
 	}
+	log.Info("Jobs already triggered, checking mode...", "jobIDs", jobIDs, "mode", pod.Annotations[AnnotationMode])
 
 	// 4. In "Async" mode, return
 	if pod.Annotations[AnnotationMode] != ModeSync {
+		log.Info("Exiting silently: Pod is not in Sync mode.")
 		return ctrl.Result{}, nil
 	}
 
 	// 5. In "Sync" mode, check if the gate is already removed
+	log.Info("Pod is in Sync mode, checking scheduling gate...")
 	if !r.hasSchedulingGate(&pod) {
+		log.Info("Exiting silently: Scheduling gate is already removed.")
 		return ctrl.Result{}, nil
 	}
 
 	// 6. Poll the status of ongoing jobs
+	log.Info("Entering Phase 2: Polling job statuses...", "jobIDs", jobIDs)
 	return r.pollJobStatuses(ctx, &pod, strings.Split(jobIDs, ","))
 }
 
@@ -261,7 +266,7 @@ func (r *PodReconciler) pollJobStatuses(ctx context.Context, pod *corev1.Pod, jo
 	log.Info("All prefetch jobs completed! Unblocking Pod.")
 
 	// Clean up the annotation (optional, but good practice)
-	delete(pod.Annotations, AnnotationJobIDs)
+	// delete(pod.Annotations, AnnotationJobIDs)
 	
 	// Remove the scheduling gate to finally start the Pod
 	return r.removeGate(ctx, pod) // (Or put your inline gate removal code here)

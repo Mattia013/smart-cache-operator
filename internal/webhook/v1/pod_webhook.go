@@ -62,12 +62,15 @@ func (d *PodDefaulter) Default(_ context.Context, obj *corev1.Pod) error {
 	}
 
 	prefetchData, hasPrefetch := obj.Annotations[AnnotationPrefetch]
-	if hasPrefetch && prefetchData != "" {
-		return nil
-	}
+	if !hasPrefetch || prefetchData == "" {
+        return nil
+    }
 
 	if !json.Valid([]byte(prefetchData)) {
 		podlog.Info("Invalid JSON in prefetch annotation, skipping gate injection, pod", obj.GetName(), "namespace", obj.GetNamespace())
+	}
+	if _, hasJobs := obj.Annotations["cubbit.cache/job-ids"]; hasJobs {
+		return nil
 	}
 
 	mode := obj.Annotations[AnnotationMode]
@@ -76,7 +79,7 @@ func (d *PodDefaulter) Default(_ context.Context, obj *corev1.Pod) error {
 		// Verify the gate is not already set
 		for _, gate := range obj.Spec.SchedulingGates {
 			if gate.Name == SchedulingGateName {
-				podlog.Info("Scheduling gate already present, skipping injection, pod", obj.GetName(), "namespace", obj.GetNamespace())
+				podlog.Info("Scheduling gate already present, skipping injection", "pod", obj.GetName(), "namespace", obj.GetNamespace())
 				return nil
 			}
 		}
