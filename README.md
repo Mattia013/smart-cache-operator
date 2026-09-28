@@ -1,8 +1,33 @@
 # smart-cache-operator
-// TODO(user): Add simple overview of use/purpose
+A Kubernetes operator that orchestrates data prefetching for Cubbit Smart Cache, ensuring data is warmed up and available at the edge before dependent Pods are scheduled.
 
 ## Description
-// TODO(user): An in-depth paragraph about your project and overview of use
+The Smart Cache Operator integrates Cubbit Smart Cache natively into the Kubernetes scheduling lifecycle. It watches for Pods with specific `cubbit.cache/prefetch` annotations and interacts with the Smart Cache HTTP API to trigger data prefetch jobs. 
+
+The operator supports two operational modes:
+* **Async Mode:** The operator triggers the prefetch job and allows the Pod to schedule and start immediately.
+* **Sync Mode:** The operator uses a Mutating Webhook to inject a Pod `SchedulingGate` (`cubbit.cache/warming`) at creation. The controller then polls the Smart Cache API asynchronously (every 5 seconds). Once all prefetch jobs report a `completed` or `failed` state, the operator removes the scheduling gate, unblocking the Pod so the Kubernetes scheduler can place it on a node. 
+
+Because it leverages native `SchedulingGates`, this operator is **100% compatible with Liqo**. Pods in sync mode are cleanly paused before Liqo's virtual kubelet intercepts them, allowing you to pre-warm remote caches before offloading edge workloads.
+
+### Usage Example
+To use the operator, add the required annotations to your Pod spec:
+
+```yaml
+metadata:
+  annotations:
+    cubbit.cache/mode: "sync" # or "async"
+    cubbit.cache/prefetch: |
+      [
+        {
+          "bucket": "my-dataset-bucket",
+          "prefix": "models/v2/",
+          "access_key_id": "YOUR_ACCESS_KEY",
+          "secret_access_key": "YOUR_SECRET_KEY",
+          "grace_period": "1h"
+        }
+      ]
+```
 
 ## Getting Started
 
@@ -37,6 +62,13 @@ make deploy IMG=<some-registry>/smart-cache-operator:tag
 
 > **NOTE**: If you encounter RBAC errors, you may need to grant yourself cluster-admin
 privileges or be logged in as admin.
+
+**Configure the Smart Cache API Endpoint:**
+The operator requires the `SMART_CACHE_API_ENDPOINT` environment variable to know where to send the prefetch requests. Inject it into the running deployment using the following command:
+
+```sh
+kubectl set env deployment/smart-cache-operator-controller-manager -n smart-cache-operator-system SMART_CACHE_API_ENDPOINT="http://<your-smart-cache-ip>:<port>"
+```
 
 **Create instances of your solution**
 You can apply the samples (examples) from the config/sample:
