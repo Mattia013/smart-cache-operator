@@ -20,12 +20,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"strings"
 	"time"
-	"fmt"
-	"io"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
@@ -58,15 +58,18 @@ type PrefetchResponse struct {
 }
 
 type JobStatusResponse struct {
-	JobID  string `json:"job_id"`
-	Status string `json:"status"`
+	JobID             string `json:"job_id"`
+	Status            string `json:"status"`
+	ObjectsDiscovered int    `json:"objects_discovered"`
+	ObjectsCached     int    `json:"objects_cached"`
+	ObjectsSkipped    int    `json:"objects_skipped"`
 }
 
 // PodReconciler reconciles a Pod object
 type PodReconciler struct {
 	client.Client
-	Scheme     *runtime.Scheme
-	HTTPClient *http.Client
+	Scheme             *runtime.Scheme
+	HTTPClient         *http.Client
 	SmartCacheEndpoint string
 }
 
@@ -173,7 +176,7 @@ func (r *PodReconciler) triggerPrefetchJobs(ctx context.Context, pod *corev1.Pod
 			log.Error(err, "Smart Cache POST network request failed", "bucket", req.Bucket)
 			continue
 		}
-		
+
 		if resp.StatusCode >= 400 {
 			log.Error(fmt.Errorf("HTTP %d", resp.StatusCode), "Smart Cache API rejected request", "bucket", req.Bucket)
 			resp.Body.Close()
@@ -231,7 +234,6 @@ func (r *PodReconciler) hasSchedulingGate(pod *corev1.Pod) bool {
 	return false
 }
 
-
 func (r *PodReconciler) pollJobStatuses(ctx context.Context, pod *corev1.Pod, jobIDs []string) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 	allJobsFinished := true
@@ -247,37 +249,49 @@ func (r *PodReconciler) pollJobStatuses(ctx context.Context, pod *corev1.Pod, jo
 			return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 		}
 
-		if status == "failed" {
+		if status.Status == "failed" {
 			log.Error(nil, "Smart Cache prefetch job failed! Pod will start without cached data.", "jobID", jobID)
 			continue // Treat as finished so we don't stall the pod forever
 		}
 
-		if status != "completed" {
-			log.Info("Prefetch job still in progress...", "jobID", jobID, "status", status)
+		// A completed API job is usable only when it found objects and either
+		// cached at least one or confirmed that at least one was already cached.
+		objectsCached := status.ObjectsCached > 0 || status.ObjectsSkipped > 0
+		if status.Status != "completed" || status.ObjectsDiscovered == 0 || !objectsCached {
+			log.Info("Prefetch job is not ready to unblock Pod",
+				"jobID", jobID,
+				"status", status.Status,
+				"objectsDiscovered", status.ObjectsDiscovered,
+				"objectsCached", status.ObjectsCached,
+				"objectsSkipped", status.ObjectsSkipped,
+			)
 			allJobsFinished = false
 			break
 		}
 	}
 
 	if !allJobsFinished {
+		// Poll again while any job is incomplete or has not produced a usable
+		// cache result yet.
 		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 	}
 
 	log.Info("All prefetch jobs completed! Unblocking Pod.")
 
-	// Clean up the annotation (optional, but good practice)
+	// Keep the job IDs for observability; the scheduling gate is the source of
+	// truth for whether this Pod is still waiting on prefetch.
 	// delete(pod.Annotations, AnnotationJobIDs)
-	
+
 	// Remove the scheduling gate to finally start the Pod
 	return r.removeGate(ctx, pod) // (Or put your inline gate removal code here)
 }
 
-func (r *PodReconciler) checkJobStatus(jobID string) (string, error) {
+func (r *PodReconciler) checkJobStatus(jobID string) (JobStatusResponse, error) {
 	endpoint := os.Getenv("SMART_CACHE_API_ENDPOINT")
 	token := os.Getenv("SMART_CACHE_API_TOKEN")
 
 	if endpoint == "" {
-		return "", fmt.Errorf("SMART_CACHE_API_ENDPOINT is empty")
+		return JobStatusResponse{}, fmt.Errorf("SMART_CACHE_API_ENDPOINT is empty")
 	}
 
 	baseURL := strings.TrimRight(endpoint, "/")
@@ -285,7 +299,7 @@ func (r *PodReconciler) checkJobStatus(jobID string) (string, error) {
 
 	httpReq, err := http.NewRequest(http.MethodGet, statusURL, nil)
 	if err != nil {
-		return "", fmt.Errorf("failed to construct status request: %w", err)
+		return JobStatusResponse{}, fmt.Errorf("failed to construct status request: %w", err)
 	}
 
 	if token != "" {
@@ -294,29 +308,30 @@ func (r *PodReconciler) checkJobStatus(jobID string) (string, error) {
 
 	resp, err := r.HTTPClient.Do(httpReq)
 	if err != nil {
-		return "", fmt.Errorf("network request failed: %w", err)
+		return JobStatusResponse{}, fmt.Errorf("network request failed: %w", err)
 	}
 	defer resp.Body.Close()
 
 	bodyBytes, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return "", fmt.Errorf("failed to read response body: %w", err)
+		return JobStatusResponse{}, fmt.Errorf("failed to read response body: %w", err)
 	}
 	bodyString := strings.ToLower(strings.TrimSpace(string(bodyBytes)))
 
-	// Handle the eventual consistency "job not found" edge case directly
+	// A newly-created job may not be visible immediately, so treat a missing
+	// job as pending rather than unblocking the Pod prematurely.
 	if resp.StatusCode == http.StatusNotFound || strings.Contains(bodyString, "job not found") {
-		return "pending", nil
+		return JobStatusResponse{Status: "pending"}, nil
 	}
 
 	if resp.StatusCode >= 400 {
-		return "", fmt.Errorf("API returned HTTP %d: %s", resp.StatusCode, bodyString)
+		return JobStatusResponse{}, fmt.Errorf("API returned HTTP %d: %s", resp.StatusCode, bodyString)
 	}
 
 	var result JobStatusResponse
 	if err := json.Unmarshal(bodyBytes, &result); err != nil {
-		return "", fmt.Errorf("failed to decode JSON response: %w, body: %s", err, bodyString)
+		return JobStatusResponse{}, fmt.Errorf("failed to decode JSON response: %w, body: %s", err, bodyString)
 	}
 
-	return result.Status, nil
+	return result, nil
 }
